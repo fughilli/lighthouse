@@ -182,6 +182,30 @@ pub enum StationDrop {
     Unlocked,
 }
 
+/// Why a tracker that isn't tracking didn't start (Kernel::no_start): the latest reason
+/// it gave, for a host to log while a spot never locks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NoStart {
+    /// Light on a slot whose station isn't named yet (its OOTX, or a relock to come).
+    SlotUnnamed,
+    /// Light from a station with no pose (not solved, dropped, or not sent yet).
+    StationUnplaced(u32),
+    /// No station seen on both axes in the recent sweeps.
+    OneAxis,
+    /// Too few sensor hits in the recent sweeps to bootstrap from (10 needed).
+    FewHits(u8),
+    /// Spinning (gyro over start_max_gyro).
+    Spinning,
+    /// A bootstrap is out (deferred).
+    Pending,
+    /// The last bootstrap's fit was too poor to start on (rms in rad, inliers of obs).
+    PoorFit { rms: Real, inliers: u16, obs: u16 },
+    /// The last bootstrap came back against stations that have moved since.
+    Stale,
+    /// The last bootstrap was given up: out longer than max_backlog sweeps.
+    TooSlow,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrackLoss {
     Gated,
@@ -610,6 +634,16 @@ impl Clock {
     }
 }
 
+impl Device {
+    /// Light it can't use at all: the reason, unless light it can use (another station's)
+    /// already got further toward a start.
+    fn note_unusable(&mut self, why: NoStart) {
+        if matches!(self.no_start, None | Some(NoStart::SlotUnnamed) | Some(NoStart::StationUnplaced(_))) {
+            self.no_start = Some(why);
+        }
+    }
+}
+
 struct StationEntry {
     id: u32,
     /// From a saved calibration: refinements are pulled toward it.
@@ -739,6 +773,8 @@ struct Device {
     /// axis, part, hits at unwrapped times) to run through the track it starts.
     start_pending: Option<u32>,
     backlog: Vec<(u32, u8, u8, Vec<(i64, SensorHits)>)>,
+    /// Why it isn't tracking, as of its latest sweep (Kernel::no_start).
+    no_start: Option<NoStart>,
     /// Per station, the newest sweep's time (ticks, unwrapped); and the first sweep's.
     station_light: Vec<(u32, i64)>,
     first_light: Option<i64>,
@@ -806,6 +842,15 @@ impl Kernel {
         }
     }
 
+    /// Why tracker `dev`, not tracking, hasn't started (None: tracking, or no light yet).
+    pub fn no_start(&self, dev: DeviceId) -> Option<NoStart> {
+        let d = self.devices.iter().find(|d| d.id == dev)?;
+        if d.track.is_some() {
+            return None;
+        }
+        d.no_start
+    }
+
     pub fn push(&mut self, input: Input, out: &mut Vec<Event>) {
         match input {
             Input::DeviceAdded { dev, model, wireless } => {
@@ -837,6 +882,7 @@ impl Kernel {
                     bias_slots: Vec::new(),
                     start_pending: None,
                     backlog: Vec::new(),
+                    no_start: None,
                     station_light: Vec::new(),
                     first_light: None,
                     last_expiry_check: 0,
@@ -1275,7 +1321,10 @@ impl Kernel {
                 }
             }
         }
-        let Some(sid) = self.devices[di].slot_station[s.slot as usize] else { return };
+        let Some(sid) = self.devices[di].slot_station[s.slot as usize] else {
+            self.devices[di].note_unusable(NoStart::SlotUnnamed);
+            return;
+        };
         {
             let d = &mut self.devices[di];
             let t = d.clock.unwrap(s.sync_time);
@@ -1295,6 +1344,7 @@ impl Kernel {
         }
         // Only light from a placed station is used.
         if self.stations[si].model.is_none() {
+            self.devices[di].note_unusable(NoStart::StationUnplaced(sid));
             return;
         }
         let cfg = self.cfg;
@@ -1321,6 +1371,7 @@ impl Kernel {
                 if d.backlog.len() >= cfg.max_backlog {
                     d.start_pending = None; // too old by the time it's back
                     d.backlog.clear();
+                    d.no_start = Some(NoStart::TooSlow);
                 } else {
                     let hits = unwrap_hits(&mut d.clock, &s.hits);
                     d.backlog.push((sid, s.axis, s.part, hits));
@@ -1593,6 +1644,7 @@ impl Kernel {
 
     fn try_start_tracking(&mut self, di: usize, out: &mut Vec<Event>) {
         if self.devices[di].start_pending.is_some() {
+            self.devices[di].no_start = Some(NoStart::Pending);
             return;
         }
         let cfg = self.cfg;
@@ -1612,12 +1664,15 @@ impl Kernel {
             .filter_map(|id| self.stations.iter().find(|s| s.id == *id).and_then(|s| s.model.clone()))
             .collect();
         if models.len() != ids.len() {
+            let unplaced = ids.iter().find(|id| !self.stations.iter().any(|s| s.id == **id && s.model.is_some()));
+            self.devices[di].no_start = unplaced.map(|id| NoStart::StationUnplaced(*id));
             return;
         }
         let d = &mut self.devices[di];
         // Both axes of some station needed.
         let axes = |id: u32| d.recent.iter().filter(|r| r.0 == id).map(|r| r.1).fold(0u8, |m, a| m | (1 << a));
         if !ids.iter().any(|&id| axes(id) == 3) {
+            d.no_start = Some(NoStart::OneAxis);
             return;
         }
         let mut cands: Vec<CandidateObs> = Vec::new();
@@ -1635,6 +1690,7 @@ impl Kernel {
             }
         }
         if cands.len() < 10 {
+            d.no_start = Some(NoStart::FewHits(cands.len() as u8));
             return;
         }
         if cfg.start_interval > 0.0 {
@@ -1647,6 +1703,7 @@ impl Kernel {
         // Not while it spins: the candidates span a cycle or two of sweeps, and at a few
         // rad/s their poses differ by degrees (a lock ~8 cm off while a swing came to rest).
         if d.last_imu.is_some_and(|x| x.2.norm() > cfg.start_max_gyro) {
+            d.no_start = Some(NoStart::Spinning);
             return;
         }
         // The accelerometer is "up" only while it reads gravity alone: mid-motion it adds
@@ -1679,9 +1736,12 @@ impl Kernel {
         // stale, a fresh one every 1.5 s, and the tracker never tracked again.
         let current = |id: u32| self.stations.iter().find(|s| s.id == id).and_then(|s| s.model.as_ref());
         if w.stations_gen != self.stations_gen && !w.ids.iter().zip(&w.models).all(|(id, m)| current(*id) == Some(m)) {
+            self.devices[di].no_start = Some(NoStart::Stale);
             return;
         }
         if !(sol.rms < 2e-3) || sol.inliers < 8 || sol.inliers * 3 < sol.obs * 2 {
+            self.devices[di].no_start =
+                Some(NoStart::PoorFit { rms: sol.rms, inliers: sol.inliers.min(u16::MAX as usize) as u16, obs: sol.obs.min(u16::MAX as usize) as u16 });
             return;
         }
         d.track = Some(TrackState::new(&sol.world_from_body, &sol.cov.scale(4.0), w.t, cfg.track.angle_bias_init));
@@ -1689,6 +1749,7 @@ impl Kernel {
         d.gated_run = 0;
         d.coasting = false;
         d.recent.clear();
+        d.no_start = None;
         out.push(Event::TrackingStarted { dev: d.id, rms: sol.rms });
         let n = backlog.len();
         for (i, (sid, axis, part, hits)) in backlog.into_iter().enumerate() {
@@ -2548,6 +2609,26 @@ mod tests {
         assert!(pos.sub(p.pos).norm() < 0.01, "{:?}", pos);
         sim.hold(&p, 1.5, false);
         assert!(sim.lost().is_empty(), "{:?}", sim.lost());
+    }
+
+    #[test]
+    fn no_start_says_why_a_tracker_isnt_tracking() {
+        let mut sim = Sim::deferred(false);
+        let p = table();
+        sim.hold(&p, 0.1, false);
+        let jobs: Vec<SolveJob> = sim.take_jobs().into_iter().filter(|j| j.kind() == "start").collect();
+        assert_eq!(jobs.len(), 1);
+        sim.hold(&p, 0.1, false);
+        assert_eq!(sim.k.no_start(0), Some(NoStart::Pending));
+        sim.finish(jobs);
+        assert_eq!(sim.started(), 1);
+        assert_eq!(sim.k.no_start(0), None, "tracking");
+        // Its only placed station forgotten: light it can't use.
+        sim.k.push(Input::ForgetStation { id: C }, &mut sim.out);
+        sim.b_on = false;
+        sim.hold(&p, 0.2, false);
+        assert!(sim.k.devices[0].track.is_none());
+        assert_eq!(sim.k.no_start(0), Some(NoStart::StationUnplaced(C)));
     }
 
     /// PixieLamp2 adopting lhd's stations: lhd sent one this tracker never sees every
