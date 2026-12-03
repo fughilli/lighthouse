@@ -177,6 +177,9 @@ pub enum StationDrop {
     NotSeen,
     /// [`Input::ForgetStation`].
     Forgotten,
+    /// Its OOTX unlock count changed under [`KernelConfig::stations_fixed`]: it lost its
+    /// rotor lock (knocked, or power-cycled), so its pose can't be trusted until solved again.
+    Unlocked,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -303,6 +306,12 @@ pub struct KernelConfig {
     pub relocate_agree_pos: Real,
     pub relocate_agree_rot: Real,
     pub relocate_timeout: Real,
+    /// A fixed install: stations move only when knocked, and their OOTX says so. Once
+    /// placed, a station is never refined from more scenes (MoreScenes), checked against
+    /// still scenes (check_stations), relocated (relocate_*) or expired (station_expire).
+    /// Its pose changes only when its OOTX does: a tilt (station_tilt) levels it again, a
+    /// changed unlock count drops it (StationDrop::Unlocked) to be solved again.
+    pub stations_fixed: bool,
 }
 
 impl Default for KernelConfig {
@@ -352,6 +361,7 @@ impl Default for KernelConfig {
             relocate_agree_pos: 0.01,
             relocate_agree_rot: (0.3 as Real).to_radians(),
             relocate_timeout: 30.0,
+            stations_fixed: false,
         }
     }
 }
@@ -939,7 +949,7 @@ impl Kernel {
         let Some(di) = self.devices.iter().position(|d| d.id == dev) else { return };
         let d = &mut self.devices[di];
         let t = d.clock.unwrap(time) + (cfg.imu_time_offset * TPS) as i64;
-        if cfg.station_expire > 0.0 && t - d.last_expiry_check >= TPS as i64 {
+        if cfg.station_expire > 0.0 && !cfg.stations_fixed && t - d.last_expiry_check >= TPS as i64 {
             d.last_expiry_check = t;
             self.expire_stations(out);
         }
@@ -1138,7 +1148,8 @@ impl Kernel {
         self.scenes.push(rec);
         if self.cfg.auto_calibrate {
             let reason = self.auto_reason(self.scenes.len() - 1);
-            if reason != CalibrationReason::MoreScenes || !self.world_fixed || self.scenes.len() >= 2 {
+            let refine = reason == CalibrationReason::MoreScenes;
+            if !(refine && self.cfg.stations_fixed) && (!refine || !self.world_fixed || self.scenes.len() >= 2) {
                 self.calibrate(reason, out);
             }
         }
@@ -1205,6 +1216,10 @@ impl Kernel {
                 let si = self.station_index(info.id);
                 let st = &mut self.stations[si];
                 let new_info = st.info.as_ref() != Some(&info);
+                let id = info.id;
+                let unlocked = self.cfg.stations_fixed
+                    && (st.model.is_some() || st.prior.is_some())
+                    && st.info.as_ref().is_some_and(|i| i.unlock_count != info.unlock_count);
                 st.cal = Some(info.cal);
                 if let Some(m) = st.model.as_mut() {
                     m.cal = info.cal;
@@ -1214,7 +1229,11 @@ impl Kernel {
                 if changed || new_info {
                     out.push(Event::StationSeen { dev, slot, info });
                 }
-                self.check_tilt(si, up, out);
+                if unlocked {
+                    self.drop_station(id, StationDrop::Unlocked, out);
+                } else {
+                    self.check_tilt(si, up, out);
+                }
             }
             TimingEvent::OotxError { .. } => {}
             TimingEvent::SlotShifted => {
@@ -1425,7 +1444,7 @@ impl Kernel {
         // Still, on one station, and the optical pose walked away from where the tracker
         // settled: the IMU says it didn't move, so the station did (KernelConfig::relocate_*).
         // Hold the tracker there and solve the station again once it settles.
-        if calibrated == 1 && d.relocating.is_none() {
+        if calibrated == 1 && d.relocating.is_none() && !cfg.stations_fixed {
             if let Some((held, ref_sigma)) = d.still_ref {
                 let p = track.pose();
                 let dpos = p.pos.sub(held.pos).norm();
@@ -1729,7 +1748,7 @@ impl Kernel {
     /// `moved_after` disagreeing scenes in a row, drops the calibration.
     fn check_stations(&mut self, rec: &SceneRecord, out: &mut Vec<Event>) {
         let cfg = self.cfg;
-        if !cfg.check_stations {
+        if !cfg.check_stations || cfg.stations_fixed {
             return;
         }
         let (ids, known): (Vec<u32>, Vec<StationModel>) = self
@@ -2818,6 +2837,124 @@ mod tests {
         sim.hold(&p, 2.0, false);
         assert!(sim.out[n..].iter().any(|e| matches!(e, Event::TrackingStarted { .. })), "tracking didn't restart");
         assert!(sim.k.devices[0].track.is_some());
+    }
+
+    // ------------------------------------------------- stations_fixed (a fixed install)
+
+    #[test]
+    fn fixed_stations_never_expire() {
+        let mut sim = sim_with_stale_b(5.0);
+        sim.k.cfg.stations_fixed = true;
+        let p = table();
+        sim.hold(&p, 8.0, false);
+        assert!(dropped(&sim.out).is_empty(), "{:?}", dropped(&sim.out));
+        assert!(model_of(&sim.k, B).is_some());
+    }
+
+    /// Scenes in three places with C (loaded) placed: the calibrations they make.
+    fn scenes_in_three_places(fixed: bool) -> (Sim, Vec<(CalibrationReason, Vec<u32>)>) {
+        let mut sim = Sim::new(true);
+        sim.k.cfg.stations_fixed = fixed;
+        sim.scene(&table());
+        let q = Pose { pos: Vec3::new(-0.3, 0.4, 1.0), rot: Quat::from_rotvec(Vec3::new(0.0, 0.0, -0.6)) };
+        sim.scene(&q);
+        let r = Pose { pos: Vec3::new(0.5, 0.3, 0.7), rot: Quat::from_rotvec(Vec3::new(0.2, 0.0, 2.0)) };
+        sim.scene(&r);
+        let cals = sim.calibrations();
+        (sim, cals)
+    }
+
+    #[test]
+    fn fixed_stations_are_not_refined_by_more_scenes() {
+        let (_, cals) = scenes_in_three_places(false);
+        assert!(cals.iter().any(|c| c.0 == CalibrationReason::MoreScenes), "the control refined nothing: {:?}", cals);
+        let (sim, cals) = scenes_in_three_places(true);
+        assert!(cals.is_empty(), "{:?}", cals);
+        assert_eq!(model_of(&sim.k, C).unwrap().world_from_station, sim.c.world_from_station);
+    }
+
+    #[test]
+    fn a_fixed_station_is_not_relocated_by_a_walking_pose() {
+        let mut sim = Sim::new(true);
+        sim.k.cfg.stations_fixed = true;
+        let p = table();
+        sim.hold(&p, 3.0, false);
+        let placed = model_of(&sim.k, C).expect("C not placed").world_from_station;
+        let n = sim.out.len();
+        // What a_station_moved_under_a_still_tracker_is_solved_again_not_the_tracker
+        // relocates; fixed, the OOTX (unchanged here) is all that may move it.
+        move_c(&mut sim, &p, (5.0 as Real).to_radians(), Vec3::new(0.1, 0.0, 0.0), 1.0, 20);
+        sim.hold(&p, 4.0, false);
+        assert!(relocated(&sim.out[n..]).is_none(), "relocated a fixed station");
+        assert_eq!(model_of(&sim.k, C).unwrap().world_from_station, placed);
+    }
+
+    #[test]
+    fn a_fixed_station_whose_unlock_count_changes_is_solved_again() {
+        let mut sim = Sim::new(true);
+        sim.k.cfg.stations_fixed = true;
+        let p = table();
+        // B placed too (a new station is still solved), so C comes back into the same world.
+        sim.name_b();
+        sim.scene(&p);
+        assert!(model_of(&sim.k, C).is_some() && sim.b_placed(), "{:?}", sim.calibrations());
+        let mut inf = info(C, 2, &sim.c);
+        sim.k.timing_event(0, TimingEvent::Station { slot: 0, info: inf.clone() }, &mut sim.out);
+        assert!(dropped(&sim.out).is_empty(), "the same OOTX dropped it");
+        // Knocked out of its rotor lock: the count goes up, and the station moved.
+        inf.unlock_count = 1;
+        sim.c.world_from_station.pos = sim.c.world_from_station.pos.add(Vec3::new(0.05, 0.0, 0.0));
+        let n = sim.out.len();
+        sim.k.timing_event(0, TimingEvent::Station { slot: 0, info: inf.clone() }, &mut sim.out);
+        assert_eq!(dropped(&sim.out[n..]), alloc::vec![(C, StationDrop::Unlocked)]);
+        assert!(model_of(&sim.k, C).is_none());
+        // Once: the new count is the station's now.
+        sim.k.timing_event(0, TimingEvent::Station { slot: 0, info: inf }, &mut sim.out);
+        assert_eq!(dropped(&sim.out[n..]).len(), 1);
+        // Solved again where it is now.
+        sim.scene(&p);
+        let m = model_of(&sim.k, C).expect("not solved again");
+        let off = m.world_from_station.pos.sub(sim.c.world_from_station.pos).norm();
+        assert!(off < 0.01, "solved {:.1} mm off", off * 1e3);
+    }
+
+    /// PixieLamp2 (2026-12-02): adopting lhd's two stations, left still for 15 minutes where
+    /// only one reaches it; its pose in W walked 27 cm. Configured as lh_p4 does once lhd's
+    /// stations come in, nothing may move W: no station changes, the pose stays put.
+    #[test]
+    fn a_still_tracker_at_a_one_station_spot_keeps_a_fixed_world() {
+        let mut sim = sim_with_stale_b(60.0);
+        sim.k.cfg.auto_calibrate = false;
+        sim.k.cfg.check_stations = false;
+        sim.k.cfg.stations_fixed = true;
+        sim.b_on = false;
+        let (b0, c0) = (model_of(&sim.k, B).unwrap().world_from_station, model_of(&sim.k, C).unwrap().world_from_station);
+        let p = table();
+        sim.hold(&p, 5.0, false);
+        assert!(sim.k.devices[0].track.is_some(), "no lock on C alone");
+        let n = sim.out.len();
+        sim.hold(&p, 180.0, false);
+        assert!(dropped(&sim.out).is_empty(), "{:?}", dropped(&sim.out));
+        assert!(sim.calibrations().is_empty(), "{:?}", sim.calibrations());
+        assert_eq!(model_of(&sim.k, B).unwrap().world_from_station, b0);
+        assert_eq!(model_of(&sim.k, C).unwrap().world_from_station, c0);
+        assert!(lost(&sim.out, n).is_empty(), "lost: {:?}", lost(&sim.out, n));
+        let errs = pose_errors(&sim.out, n, &p);
+        assert!(!errs.is_empty());
+        let worst = errs.iter().cloned().fold(0.0, Real::max);
+        assert!(worst < 0.01, "the still tracker's pose walked {:.1} mm", worst * 1e3);
+    }
+
+    #[test]
+    fn an_unlock_count_change_is_ignored_unless_fixed() {
+        let mut sim = Sim::new(true);
+        sim.scene(&table());
+        let mut inf = info(C, 2, &sim.c);
+        sim.k.timing_event(0, TimingEvent::Station { slot: 0, info: inf.clone() }, &mut sim.out);
+        inf.unlock_count = 1;
+        sim.k.timing_event(0, TimingEvent::Station { slot: 0, info: inf }, &mut sim.out);
+        assert!(dropped(&sim.out).is_empty(), "{:?}", dropped(&sim.out));
+        assert!(model_of(&sim.k, C).is_some());
     }
 
     #[test]
