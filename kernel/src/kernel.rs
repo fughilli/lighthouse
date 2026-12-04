@@ -336,6 +336,13 @@ pub struct KernelConfig {
     /// Its pose changes only when its OOTX does: a tilt (station_tilt) levels it again, a
     /// changed unlock count drops it (StationDrop::Unlocked) to be solved again.
     pub stations_fixed: bool,
+    /// At most this many of a fresh track's backlog sweeps (the light that came while its
+    /// bootstrap was out) per input; the rest on the inputs after, with the track held
+    /// back from the IMU until it has caught up. 0: all at once, in the input that starts
+    /// it. On the P4 a sweep through the filter is ~2-3 ms and a backlog up to max_backlog
+    /// (900): at once, starting a track held the tracker task for 1.6-3.9 s, with render
+    /// stalled and the USB reports dropped (Silence), every start (PixieLamp2, 2026-12-03).
+    pub catchup_per_input: usize,
 }
 
 impl Default for KernelConfig {
@@ -386,6 +393,7 @@ impl Default for KernelConfig {
             relocate_agree_rot: (0.3 as Real).to_radians(),
             relocate_timeout: 30.0,
             stations_fixed: false,
+            catchup_per_input: 0,
         }
     }
 }
@@ -773,6 +781,9 @@ struct Device {
     /// axis, part, hits at unwrapped times) to run through the track it starts.
     start_pending: Option<u32>,
     backlog: Vec<(u32, u8, u8, Vec<(i64, SensorHits)>)>,
+    /// A fresh track's backlog still to run through it (catchup_per_input), oldest first;
+    /// the light that comes meanwhile queues behind it.
+    catchup: VecDeque<(u32, u8, u8, Vec<(i64, SensorHits)>)>,
     /// Why it isn't tracking, as of its latest sweep (Kernel::no_start).
     no_start: Option<NoStart>,
     /// Per station, the newest sweep's time (ticks, unwrapped); and the first sweep's.
@@ -882,6 +893,7 @@ impl Kernel {
                     bias_slots: Vec::new(),
                     start_pending: None,
                     backlog: Vec::new(),
+                    catchup: VecDeque::new(),
                     no_start: None,
                     station_light: Vec::new(),
                     first_light: None,
@@ -1052,6 +1064,11 @@ impl Kernel {
         }
         if scene_ended {
             self.finish_scene(di, out);
+        }
+        if !self.devices[di].catchup.is_empty() {
+            // Behind the IMU still: the backlog's light first (the samples stay queued).
+            self.catch_up(di, out);
+            return;
         }
         let d = &mut self.devices[di];
         // In the dark (no hit used for coast_after): dead reckon on the IMU, judged on the
@@ -1381,7 +1398,28 @@ impl Kernel {
             return;
         }
         let hits = unwrap_hits(&mut self.devices[di].clock, &s.hits);
+        if !self.devices[di].catchup.is_empty() {
+            self.devices[di].catchup.push_back((sid, s.axis, s.part, hits));
+            self.catch_up(di, out);
+            return;
+        }
         self.track_sweep(di, sid, s.axis, s.part, hits, true, out);
+    }
+
+    /// Runs the next of a fresh track's backlog through it (catchup_per_input at a time),
+    /// a pose out with the last.
+    fn catch_up(&mut self, di: usize, out: &mut Vec<Event>) {
+        let k = if self.cfg.catchup_per_input == 0 { usize::MAX } else { self.cfg.catchup_per_input };
+        for _ in 0..k {
+            let d = &mut self.devices[di];
+            if d.track.is_none() {
+                d.catchup.clear();
+                return;
+            }
+            let Some((sid, axis, part, hits)) = d.catchup.pop_front() else { return };
+            let last = d.catchup.is_empty();
+            self.track_sweep(di, sid, axis, part, hits, last, out);
+        }
     }
 
     /// A sweep's hits (unwrapped times, in time order) through a device's track: `publish`
@@ -1751,13 +1789,9 @@ impl Kernel {
         d.recent.clear();
         d.no_start = None;
         out.push(Event::TrackingStarted { dev: d.id, rms: sol.rms });
-        let n = backlog.len();
-        for (i, (sid, axis, part, hits)) in backlog.into_iter().enumerate() {
-            if self.devices[di].track.is_none() {
-                break;
-            }
-            self.track_sweep(di, sid, axis, part, hits, i + 1 == n, out);
-        }
+        d.catchup.clear();
+        d.catchup.extend(backlog);
+        self.catch_up(di, out);
     }
 
     /// Runs a slow solve here, or hands it out (defer_solves).
@@ -2605,6 +2639,44 @@ mod tests {
             .rev()
             .find_map(|e| if let Event::Pose { time, world_from_body, .. } = e { Some((*time, world_from_body.pos)) } else { None })
             .expect("no pose from the backlog");
+        assert!((sim.t as i64 - time).abs() <= 2 * DT as i64, "pose at {} vs now {}", time, sim.t);
+        assert!(pos.sub(p.pos).norm() < 0.01, "{:?}", pos);
+        sim.hold(&p, 1.5, false);
+        assert!(sim.lost().is_empty(), "{:?}", sim.lost());
+    }
+
+    /// PixieLamp2 (2026-12-03): the backlog of a bootstrap out 1.6 s, run through the fresh
+    /// track all at once, held the tracker task for seconds every start. A few sweeps per
+    /// input instead: the start itself is cheap, the track catches up within a fraction of a
+    /// second, and keeps going as the all-at-once one does.
+    #[test]
+    fn a_fresh_tracks_backlog_is_run_a_few_sweeps_per_input() {
+        let mut sim = Sim::deferred(false);
+        sim.k.cfg.catchup_per_input = 2;
+        let p = table();
+        sim.hold(&p, 0.1, false);
+        let jobs: Vec<SolveJob> = sim.take_jobs().into_iter().filter(|j| j.kind() == "start").collect();
+        assert_eq!(jobs.len(), 1);
+        sim.hold(&p, 1.2, false);
+        let queued = sim.k.devices[0].backlog.len();
+        assert!(queued > 100, "{}", queued);
+        sim.finish(jobs);
+        assert_eq!(sim.started(), 1);
+        // The start ran 2 of them; the rest wait.
+        assert_eq!(sim.k.devices[0].catchup.len(), queued - 2);
+        assert!(!sim.out.iter().any(|e| matches!(e, Event::Pose { .. })), "a pose before catching up");
+        // 2 per input, 3 inputs (an IMU sample and its 2 sweeps) per sample, 2 more sweeps
+        // queued per sample: 4 a sample, the 1.2 s (600 sweeps) worked off in 0.6 s.
+        sim.hold(&p, 0.4, false);
+        assert!(!sim.k.devices[0].catchup.is_empty(), "caught up too fast for 2 a time");
+        sim.hold(&p, 0.3, false);
+        assert!(sim.k.devices[0].catchup.is_empty(), "{} left", sim.k.devices[0].catchup.len());
+        let (time, pos) = sim
+            .out
+            .iter()
+            .rev()
+            .find_map(|e| if let Event::Pose { time, world_from_body, .. } = e { Some((*time, world_from_body.pos)) } else { None })
+            .expect("no pose after catching up");
         assert!((sim.t as i64 - time).abs() <= 2 * DT as i64, "pose at {} vs now {}", time, sim.t);
         assert!(pos.sub(p.pos).norm() < 0.01, "{:?}", pos);
         sim.hold(&p, 1.5, false);
