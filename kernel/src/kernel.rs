@@ -177,6 +177,33 @@ pub enum StationDrop {
     NotSeen,
     /// [`Input::ForgetStation`].
     Forgotten,
+    /// Its OOTX unlock count changed under [`KernelConfig::stations_fixed`]: it lost its
+    /// rotor lock (knocked, or power-cycled), so its pose can't be trusted until solved again.
+    Unlocked,
+}
+
+/// Why a tracker that isn't tracking didn't start (Kernel::no_start): the latest reason
+/// it gave, for a host to log while a spot never locks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NoStart {
+    /// Light on a slot whose station isn't named yet (its OOTX, or a relock to come).
+    SlotUnnamed,
+    /// Light from a station with no pose (not solved, dropped, or not sent yet).
+    StationUnplaced(u32),
+    /// No station seen on both axes in the recent sweeps.
+    OneAxis,
+    /// Too few sensor hits in the recent sweeps to bootstrap from (10 needed).
+    FewHits(u8),
+    /// Spinning (gyro over start_max_gyro).
+    Spinning,
+    /// A bootstrap is out (deferred).
+    Pending,
+    /// The last bootstrap's fit was too poor to start on (rms in rad, inliers of obs).
+    PoorFit { rms: Real, inliers: u16, obs: u16 },
+    /// The last bootstrap came back against stations that have moved since.
+    Stale,
+    /// The last bootstrap was given up: out longer than max_backlog sweeps.
+    TooSlow,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -303,6 +330,19 @@ pub struct KernelConfig {
     pub relocate_agree_pos: Real,
     pub relocate_agree_rot: Real,
     pub relocate_timeout: Real,
+    /// A fixed install: stations move only when knocked, and their OOTX says so. Once
+    /// placed, a station is never refined from more scenes (MoreScenes), checked against
+    /// still scenes (check_stations), relocated (relocate_*) or expired (station_expire).
+    /// Its pose changes only when its OOTX does: a tilt (station_tilt) levels it again, a
+    /// changed unlock count drops it (StationDrop::Unlocked) to be solved again.
+    pub stations_fixed: bool,
+    /// At most this many of a fresh track's backlog sweeps (the light that came while its
+    /// bootstrap was out) per input; the rest on the inputs after, with the track held
+    /// back from the IMU until it has caught up. 0: all at once, in the input that starts
+    /// it. On the P4 a sweep through the filter is ~2-3 ms and a backlog up to max_backlog
+    /// (900): at once, starting a track held the tracker task for 1.6-3.9 s, with render
+    /// stalled and the USB reports dropped (Silence), every start (PixieLamp2, 2026-12-03).
+    pub catchup_per_input: usize,
 }
 
 impl Default for KernelConfig {
@@ -352,6 +392,8 @@ impl Default for KernelConfig {
             relocate_agree_pos: 0.01,
             relocate_agree_rot: (0.3 as Real).to_radians(),
             relocate_timeout: 30.0,
+            stations_fixed: false,
+            catchup_per_input: 0,
         }
     }
 }
@@ -600,6 +642,16 @@ impl Clock {
     }
 }
 
+impl Device {
+    /// Light it can't use at all: the reason, unless light it can use (another station's)
+    /// already got further toward a start.
+    fn note_unusable(&mut self, why: NoStart) {
+        if matches!(self.no_start, None | Some(NoStart::SlotUnnamed) | Some(NoStart::StationUnplaced(_))) {
+            self.no_start = Some(why);
+        }
+    }
+}
+
 struct StationEntry {
     id: u32,
     /// From a saved calibration: refinements are pulled toward it.
@@ -729,6 +781,11 @@ struct Device {
     /// axis, part, hits at unwrapped times) to run through the track it starts.
     start_pending: Option<u32>,
     backlog: Vec<(u32, u8, u8, Vec<(i64, SensorHits)>)>,
+    /// A fresh track's backlog still to run through it (catchup_per_input), oldest first;
+    /// the light that comes meanwhile queues behind it.
+    catchup: VecDeque<(u32, u8, u8, Vec<(i64, SensorHits)>)>,
+    /// Why it isn't tracking, as of its latest sweep (Kernel::no_start).
+    no_start: Option<NoStart>,
     /// Per station, the newest sweep's time (ticks, unwrapped); and the first sweep's.
     station_light: Vec<(u32, i64)>,
     first_light: Option<i64>,
@@ -796,6 +853,15 @@ impl Kernel {
         }
     }
 
+    /// Why tracker `dev`, not tracking, hasn't started (None: tracking, or no light yet).
+    pub fn no_start(&self, dev: DeviceId) -> Option<NoStart> {
+        let d = self.devices.iter().find(|d| d.id == dev)?;
+        if d.track.is_some() {
+            return None;
+        }
+        d.no_start
+    }
+
     pub fn push(&mut self, input: Input, out: &mut Vec<Event>) {
         match input {
             Input::DeviceAdded { dev, model, wireless } => {
@@ -827,6 +893,8 @@ impl Kernel {
                     bias_slots: Vec::new(),
                     start_pending: None,
                     backlog: Vec::new(),
+                    catchup: VecDeque::new(),
+                    no_start: None,
                     station_light: Vec::new(),
                     first_light: None,
                     last_expiry_check: 0,
@@ -939,7 +1007,7 @@ impl Kernel {
         let Some(di) = self.devices.iter().position(|d| d.id == dev) else { return };
         let d = &mut self.devices[di];
         let t = d.clock.unwrap(time) + (cfg.imu_time_offset * TPS) as i64;
-        if cfg.station_expire > 0.0 && t - d.last_expiry_check >= TPS as i64 {
+        if cfg.station_expire > 0.0 && !cfg.stations_fixed && t - d.last_expiry_check >= TPS as i64 {
             d.last_expiry_check = t;
             self.expire_stations(out);
         }
@@ -996,6 +1064,11 @@ impl Kernel {
         }
         if scene_ended {
             self.finish_scene(di, out);
+        }
+        if !self.devices[di].catchup.is_empty() {
+            // Behind the IMU still: the backlog's light first (the samples stay queued).
+            self.catch_up(di, out);
+            return;
         }
         let d = &mut self.devices[di];
         // In the dark (no hit used for coast_after): dead reckon on the IMU, judged on the
@@ -1138,7 +1211,8 @@ impl Kernel {
         self.scenes.push(rec);
         if self.cfg.auto_calibrate {
             let reason = self.auto_reason(self.scenes.len() - 1);
-            if reason != CalibrationReason::MoreScenes || !self.world_fixed || self.scenes.len() >= 2 {
+            let refine = reason == CalibrationReason::MoreScenes;
+            if !(refine && self.cfg.stations_fixed) && (!refine || !self.world_fixed || self.scenes.len() >= 2) {
                 self.calibrate(reason, out);
             }
         }
@@ -1205,6 +1279,10 @@ impl Kernel {
                 let si = self.station_index(info.id);
                 let st = &mut self.stations[si];
                 let new_info = st.info.as_ref() != Some(&info);
+                let id = info.id;
+                let unlocked = self.cfg.stations_fixed
+                    && (st.model.is_some() || st.prior.is_some())
+                    && st.info.as_ref().is_some_and(|i| i.unlock_count != info.unlock_count);
                 st.cal = Some(info.cal);
                 if let Some(m) = st.model.as_mut() {
                     m.cal = info.cal;
@@ -1214,7 +1292,11 @@ impl Kernel {
                 if changed || new_info {
                     out.push(Event::StationSeen { dev, slot, info });
                 }
-                self.check_tilt(si, up, out);
+                if unlocked {
+                    self.drop_station(id, StationDrop::Unlocked, out);
+                } else {
+                    self.check_tilt(si, up, out);
+                }
             }
             TimingEvent::OotxError { .. } => {}
             TimingEvent::SlotShifted => {
@@ -1256,7 +1338,10 @@ impl Kernel {
                 }
             }
         }
-        let Some(sid) = self.devices[di].slot_station[s.slot as usize] else { return };
+        let Some(sid) = self.devices[di].slot_station[s.slot as usize] else {
+            self.devices[di].note_unusable(NoStart::SlotUnnamed);
+            return;
+        };
         {
             let d = &mut self.devices[di];
             let t = d.clock.unwrap(s.sync_time);
@@ -1276,6 +1361,7 @@ impl Kernel {
         }
         // Only light from a placed station is used.
         if self.stations[si].model.is_none() {
+            self.devices[di].note_unusable(NoStart::StationUnplaced(sid));
             return;
         }
         let cfg = self.cfg;
@@ -1302,6 +1388,7 @@ impl Kernel {
                 if d.backlog.len() >= cfg.max_backlog {
                     d.start_pending = None; // too old by the time it's back
                     d.backlog.clear();
+                    d.no_start = Some(NoStart::TooSlow);
                 } else {
                     let hits = unwrap_hits(&mut d.clock, &s.hits);
                     d.backlog.push((sid, s.axis, s.part, hits));
@@ -1311,7 +1398,28 @@ impl Kernel {
             return;
         }
         let hits = unwrap_hits(&mut self.devices[di].clock, &s.hits);
+        if !self.devices[di].catchup.is_empty() {
+            self.devices[di].catchup.push_back((sid, s.axis, s.part, hits));
+            self.catch_up(di, out);
+            return;
+        }
         self.track_sweep(di, sid, s.axis, s.part, hits, true, out);
+    }
+
+    /// Runs the next of a fresh track's backlog through it (catchup_per_input at a time),
+    /// a pose out with the last.
+    fn catch_up(&mut self, di: usize, out: &mut Vec<Event>) {
+        let k = if self.cfg.catchup_per_input == 0 { usize::MAX } else { self.cfg.catchup_per_input };
+        for _ in 0..k {
+            let d = &mut self.devices[di];
+            if d.track.is_none() {
+                d.catchup.clear();
+                return;
+            }
+            let Some((sid, axis, part, hits)) = d.catchup.pop_front() else { return };
+            let last = d.catchup.is_empty();
+            self.track_sweep(di, sid, axis, part, hits, last, out);
+        }
     }
 
     /// A sweep's hits (unwrapped times, in time order) through a device's track: `publish`
@@ -1425,7 +1533,7 @@ impl Kernel {
         // Still, on one station, and the optical pose walked away from where the tracker
         // settled: the IMU says it didn't move, so the station did (KernelConfig::relocate_*).
         // Hold the tracker there and solve the station again once it settles.
-        if calibrated == 1 && d.relocating.is_none() {
+        if calibrated == 1 && d.relocating.is_none() && !cfg.stations_fixed {
             if let Some((held, ref_sigma)) = d.still_ref {
                 let p = track.pose();
                 let dpos = p.pos.sub(held.pos).norm();
@@ -1574,6 +1682,7 @@ impl Kernel {
 
     fn try_start_tracking(&mut self, di: usize, out: &mut Vec<Event>) {
         if self.devices[di].start_pending.is_some() {
+            self.devices[di].no_start = Some(NoStart::Pending);
             return;
         }
         let cfg = self.cfg;
@@ -1593,12 +1702,15 @@ impl Kernel {
             .filter_map(|id| self.stations.iter().find(|s| s.id == *id).and_then(|s| s.model.clone()))
             .collect();
         if models.len() != ids.len() {
+            let unplaced = ids.iter().find(|id| !self.stations.iter().any(|s| s.id == **id && s.model.is_some()));
+            self.devices[di].no_start = unplaced.map(|id| NoStart::StationUnplaced(*id));
             return;
         }
         let d = &mut self.devices[di];
         // Both axes of some station needed.
         let axes = |id: u32| d.recent.iter().filter(|r| r.0 == id).map(|r| r.1).fold(0u8, |m, a| m | (1 << a));
         if !ids.iter().any(|&id| axes(id) == 3) {
+            d.no_start = Some(NoStart::OneAxis);
             return;
         }
         let mut cands: Vec<CandidateObs> = Vec::new();
@@ -1616,6 +1728,7 @@ impl Kernel {
             }
         }
         if cands.len() < 10 {
+            d.no_start = Some(NoStart::FewHits(cands.len() as u8));
             return;
         }
         if cfg.start_interval > 0.0 {
@@ -1628,6 +1741,7 @@ impl Kernel {
         // Not while it spins: the candidates span a cycle or two of sweeps, and at a few
         // rad/s their poses differ by degrees (a lock ~8 cm off while a swing came to rest).
         if d.last_imu.is_some_and(|x| x.2.norm() > cfg.start_max_gyro) {
+            d.no_start = Some(NoStart::Spinning);
             return;
         }
         // The accelerometer is "up" only while it reads gravity alone: mid-motion it adds
@@ -1660,9 +1774,12 @@ impl Kernel {
         // stale, a fresh one every 1.5 s, and the tracker never tracked again.
         let current = |id: u32| self.stations.iter().find(|s| s.id == id).and_then(|s| s.model.as_ref());
         if w.stations_gen != self.stations_gen && !w.ids.iter().zip(&w.models).all(|(id, m)| current(*id) == Some(m)) {
+            self.devices[di].no_start = Some(NoStart::Stale);
             return;
         }
         if !(sol.rms < 2e-3) || sol.inliers < 8 || sol.inliers * 3 < sol.obs * 2 {
+            self.devices[di].no_start =
+                Some(NoStart::PoorFit { rms: sol.rms, inliers: sol.inliers.min(u16::MAX as usize) as u16, obs: sol.obs.min(u16::MAX as usize) as u16 });
             return;
         }
         d.track = Some(TrackState::new(&sol.world_from_body, &sol.cov.scale(4.0), w.t, cfg.track.angle_bias_init));
@@ -1670,14 +1787,11 @@ impl Kernel {
         d.gated_run = 0;
         d.coasting = false;
         d.recent.clear();
+        d.no_start = None;
         out.push(Event::TrackingStarted { dev: d.id, rms: sol.rms });
-        let n = backlog.len();
-        for (i, (sid, axis, part, hits)) in backlog.into_iter().enumerate() {
-            if self.devices[di].track.is_none() {
-                break;
-            }
-            self.track_sweep(di, sid, axis, part, hits, i + 1 == n, out);
-        }
+        d.catchup.clear();
+        d.catchup.extend(backlog);
+        self.catch_up(di, out);
     }
 
     /// Runs a slow solve here, or hands it out (defer_solves).
@@ -1729,7 +1843,7 @@ impl Kernel {
     /// `moved_after` disagreeing scenes in a row, drops the calibration.
     fn check_stations(&mut self, rec: &SceneRecord, out: &mut Vec<Event>) {
         let cfg = self.cfg;
-        if !cfg.check_stations {
+        if !cfg.check_stations || cfg.stations_fixed {
             return;
         }
         let (ids, known): (Vec<u32>, Vec<StationModel>) = self
@@ -2531,6 +2645,64 @@ mod tests {
         assert!(sim.lost().is_empty(), "{:?}", sim.lost());
     }
 
+    /// PixieLamp2 (2026-12-03): the backlog of a bootstrap out 1.6 s, run through the fresh
+    /// track all at once, held the tracker task for seconds every start. A few sweeps per
+    /// input instead: the start itself is cheap, the track catches up within a fraction of a
+    /// second, and keeps going as the all-at-once one does.
+    #[test]
+    fn a_fresh_tracks_backlog_is_run_a_few_sweeps_per_input() {
+        let mut sim = Sim::deferred(false);
+        sim.k.cfg.catchup_per_input = 2;
+        let p = table();
+        sim.hold(&p, 0.1, false);
+        let jobs: Vec<SolveJob> = sim.take_jobs().into_iter().filter(|j| j.kind() == "start").collect();
+        assert_eq!(jobs.len(), 1);
+        sim.hold(&p, 1.2, false);
+        let queued = sim.k.devices[0].backlog.len();
+        assert!(queued > 100, "{}", queued);
+        sim.finish(jobs);
+        assert_eq!(sim.started(), 1);
+        // The start ran 2 of them; the rest wait.
+        assert_eq!(sim.k.devices[0].catchup.len(), queued - 2);
+        assert!(!sim.out.iter().any(|e| matches!(e, Event::Pose { .. })), "a pose before catching up");
+        // 2 per input, 3 inputs (an IMU sample and its 2 sweeps) per sample, 2 more sweeps
+        // queued per sample: 4 a sample, the 1.2 s (600 sweeps) worked off in 0.6 s.
+        sim.hold(&p, 0.4, false);
+        assert!(!sim.k.devices[0].catchup.is_empty(), "caught up too fast for 2 a time");
+        sim.hold(&p, 0.3, false);
+        assert!(sim.k.devices[0].catchup.is_empty(), "{} left", sim.k.devices[0].catchup.len());
+        let (time, pos) = sim
+            .out
+            .iter()
+            .rev()
+            .find_map(|e| if let Event::Pose { time, world_from_body, .. } = e { Some((*time, world_from_body.pos)) } else { None })
+            .expect("no pose after catching up");
+        assert!((sim.t as i64 - time).abs() <= 2 * DT as i64, "pose at {} vs now {}", time, sim.t);
+        assert!(pos.sub(p.pos).norm() < 0.01, "{:?}", pos);
+        sim.hold(&p, 1.5, false);
+        assert!(sim.lost().is_empty(), "{:?}", sim.lost());
+    }
+
+    #[test]
+    fn no_start_says_why_a_tracker_isnt_tracking() {
+        let mut sim = Sim::deferred(false);
+        let p = table();
+        sim.hold(&p, 0.1, false);
+        let jobs: Vec<SolveJob> = sim.take_jobs().into_iter().filter(|j| j.kind() == "start").collect();
+        assert_eq!(jobs.len(), 1);
+        sim.hold(&p, 0.1, false);
+        assert_eq!(sim.k.no_start(0), Some(NoStart::Pending));
+        sim.finish(jobs);
+        assert_eq!(sim.started(), 1);
+        assert_eq!(sim.k.no_start(0), None, "tracking");
+        // Its only placed station forgotten: light it can't use.
+        sim.k.push(Input::ForgetStation { id: C }, &mut sim.out);
+        sim.b_on = false;
+        sim.hold(&p, 0.2, false);
+        assert!(sim.k.devices[0].track.is_none());
+        assert_eq!(sim.k.no_start(0), Some(NoStart::StationUnplaced(C)));
+    }
+
     /// PixieLamp2 adopting lhd's stations: lhd sent one this tracker never sees every
     /// second, the P4 dropped it as unseen in between, and every bootstrap (1.5 s out)
     /// came back stale. A station the bootstrap didn't use coming or going doesn't matter.
@@ -2818,6 +2990,124 @@ mod tests {
         sim.hold(&p, 2.0, false);
         assert!(sim.out[n..].iter().any(|e| matches!(e, Event::TrackingStarted { .. })), "tracking didn't restart");
         assert!(sim.k.devices[0].track.is_some());
+    }
+
+    // ------------------------------------------------- stations_fixed (a fixed install)
+
+    #[test]
+    fn fixed_stations_never_expire() {
+        let mut sim = sim_with_stale_b(5.0);
+        sim.k.cfg.stations_fixed = true;
+        let p = table();
+        sim.hold(&p, 8.0, false);
+        assert!(dropped(&sim.out).is_empty(), "{:?}", dropped(&sim.out));
+        assert!(model_of(&sim.k, B).is_some());
+    }
+
+    /// Scenes in three places with C (loaded) placed: the calibrations they make.
+    fn scenes_in_three_places(fixed: bool) -> (Sim, Vec<(CalibrationReason, Vec<u32>)>) {
+        let mut sim = Sim::new(true);
+        sim.k.cfg.stations_fixed = fixed;
+        sim.scene(&table());
+        let q = Pose { pos: Vec3::new(-0.3, 0.4, 1.0), rot: Quat::from_rotvec(Vec3::new(0.0, 0.0, -0.6)) };
+        sim.scene(&q);
+        let r = Pose { pos: Vec3::new(0.5, 0.3, 0.7), rot: Quat::from_rotvec(Vec3::new(0.2, 0.0, 2.0)) };
+        sim.scene(&r);
+        let cals = sim.calibrations();
+        (sim, cals)
+    }
+
+    #[test]
+    fn fixed_stations_are_not_refined_by_more_scenes() {
+        let (_, cals) = scenes_in_three_places(false);
+        assert!(cals.iter().any(|c| c.0 == CalibrationReason::MoreScenes), "the control refined nothing: {:?}", cals);
+        let (sim, cals) = scenes_in_three_places(true);
+        assert!(cals.is_empty(), "{:?}", cals);
+        assert_eq!(model_of(&sim.k, C).unwrap().world_from_station, sim.c.world_from_station);
+    }
+
+    #[test]
+    fn a_fixed_station_is_not_relocated_by_a_walking_pose() {
+        let mut sim = Sim::new(true);
+        sim.k.cfg.stations_fixed = true;
+        let p = table();
+        sim.hold(&p, 3.0, false);
+        let placed = model_of(&sim.k, C).expect("C not placed").world_from_station;
+        let n = sim.out.len();
+        // What a_station_moved_under_a_still_tracker_is_solved_again_not_the_tracker
+        // relocates; fixed, the OOTX (unchanged here) is all that may move it.
+        move_c(&mut sim, &p, (5.0 as Real).to_radians(), Vec3::new(0.1, 0.0, 0.0), 1.0, 20);
+        sim.hold(&p, 4.0, false);
+        assert!(relocated(&sim.out[n..]).is_none(), "relocated a fixed station");
+        assert_eq!(model_of(&sim.k, C).unwrap().world_from_station, placed);
+    }
+
+    #[test]
+    fn a_fixed_station_whose_unlock_count_changes_is_solved_again() {
+        let mut sim = Sim::new(true);
+        sim.k.cfg.stations_fixed = true;
+        let p = table();
+        // B placed too (a new station is still solved), so C comes back into the same world.
+        sim.name_b();
+        sim.scene(&p);
+        assert!(model_of(&sim.k, C).is_some() && sim.b_placed(), "{:?}", sim.calibrations());
+        let mut inf = info(C, 2, &sim.c);
+        sim.k.timing_event(0, TimingEvent::Station { slot: 0, info: inf.clone() }, &mut sim.out);
+        assert!(dropped(&sim.out).is_empty(), "the same OOTX dropped it");
+        // Knocked out of its rotor lock: the count goes up, and the station moved.
+        inf.unlock_count = 1;
+        sim.c.world_from_station.pos = sim.c.world_from_station.pos.add(Vec3::new(0.05, 0.0, 0.0));
+        let n = sim.out.len();
+        sim.k.timing_event(0, TimingEvent::Station { slot: 0, info: inf.clone() }, &mut sim.out);
+        assert_eq!(dropped(&sim.out[n..]), alloc::vec![(C, StationDrop::Unlocked)]);
+        assert!(model_of(&sim.k, C).is_none());
+        // Once: the new count is the station's now.
+        sim.k.timing_event(0, TimingEvent::Station { slot: 0, info: inf }, &mut sim.out);
+        assert_eq!(dropped(&sim.out[n..]).len(), 1);
+        // Solved again where it is now.
+        sim.scene(&p);
+        let m = model_of(&sim.k, C).expect("not solved again");
+        let off = m.world_from_station.pos.sub(sim.c.world_from_station.pos).norm();
+        assert!(off < 0.01, "solved {:.1} mm off", off * 1e3);
+    }
+
+    /// PixieLamp2 (2026-12-02): adopting lhd's two stations, left still for 15 minutes where
+    /// only one reaches it; its pose in W walked 27 cm. Configured as lh_p4 does once lhd's
+    /// stations come in, nothing may move W: no station changes, the pose stays put.
+    #[test]
+    fn a_still_tracker_at_a_one_station_spot_keeps_a_fixed_world() {
+        let mut sim = sim_with_stale_b(60.0);
+        sim.k.cfg.auto_calibrate = false;
+        sim.k.cfg.check_stations = false;
+        sim.k.cfg.stations_fixed = true;
+        sim.b_on = false;
+        let (b0, c0) = (model_of(&sim.k, B).unwrap().world_from_station, model_of(&sim.k, C).unwrap().world_from_station);
+        let p = table();
+        sim.hold(&p, 5.0, false);
+        assert!(sim.k.devices[0].track.is_some(), "no lock on C alone");
+        let n = sim.out.len();
+        sim.hold(&p, 180.0, false);
+        assert!(dropped(&sim.out).is_empty(), "{:?}", dropped(&sim.out));
+        assert!(sim.calibrations().is_empty(), "{:?}", sim.calibrations());
+        assert_eq!(model_of(&sim.k, B).unwrap().world_from_station, b0);
+        assert_eq!(model_of(&sim.k, C).unwrap().world_from_station, c0);
+        assert!(lost(&sim.out, n).is_empty(), "lost: {:?}", lost(&sim.out, n));
+        let errs = pose_errors(&sim.out, n, &p);
+        assert!(!errs.is_empty());
+        let worst = errs.iter().cloned().fold(0.0, Real::max);
+        assert!(worst < 0.01, "the still tracker's pose walked {:.1} mm", worst * 1e3);
+    }
+
+    #[test]
+    fn an_unlock_count_change_is_ignored_unless_fixed() {
+        let mut sim = Sim::new(true);
+        sim.scene(&table());
+        let mut inf = info(C, 2, &sim.c);
+        sim.k.timing_event(0, TimingEvent::Station { slot: 0, info: inf.clone() }, &mut sim.out);
+        inf.unlock_count = 1;
+        sim.k.timing_event(0, TimingEvent::Station { slot: 0, info: inf }, &mut sim.out);
+        assert!(dropped(&sim.out).is_empty(), "{:?}", dropped(&sim.out));
+        assert!(model_of(&sim.k, C).is_some());
     }
 
     #[test]
